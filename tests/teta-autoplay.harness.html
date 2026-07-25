@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <title>TETA autoplay harness</title>
+    <style>
+      body { font: 16px sans-serif; }
+      #layout { display: flex; gap: 24px; }
+      #course-list { width: 320px; }
+      video { display: block; width: 640px; height: 360px; background: #111; }
+    </style>
+  </head>
+  <body>
+    <h2 id="current-task">当前任务：课程 A</h2>
+    <div id="layout">
+      <section id="course-list">
+        <h3>学习内容</h3>
+        <div>视频观看</div>
+        <ul>
+          <li><a class="course-link" href="#a">课程 A</a></li>
+          <li><a id="lesson-b" class="course-link" href="#b">课程 B</a></li>
+        </ul>
+      </section>
+      <video id="player" src="lesson-a.mp4"></video>
+    </div>
+    <pre id="result">RUNNING</pre>
+
+    <script>
+      const query = new URLSearchParams(location.search);
+      const testMode = query.has('fallback') ? 'fallback' : query.has('duplicate') ? 'duplicate' : query.has('login') ? 'login' : 'normal';
+      const testState = {
+        clickCount: 0,
+        playCount: 0,
+        rejectPlayCount: testMode === 'fallback' ? 1 : 0,
+        paused: false,
+        ended: false,
+        duration: 100,
+        currentTime: 20,
+        settings: { 'teta-autoplay:enabled': true },
+      };
+
+      window.__TETA_AUTOPLAY_TEST_CONFIG__ = {
+        saveDelayMs: 20,
+        transitionTimeoutMs: 1000,
+        mediaTimeoutMs: 1000,
+        scanIntervalMs: 20,
+        pendingMaxAgeMs: 2000,
+      };
+      window.GM_getValue = (key, fallback) => key in testState.settings ? testState.settings[key] : fallback;
+      window.GM_setValue = (key, value) => { testState.settings[key] = value; };
+      window.GM_registerMenuCommand = () => {};
+      window.alert = () => {};
+
+      const player = document.getElementById('player');
+      Object.defineProperties(player, {
+        paused: { configurable: true, get: () => testState.paused },
+        ended: { configurable: true, get: () => testState.ended },
+        duration: { configurable: true, get: () => testState.duration },
+        currentTime: {
+          configurable: true,
+          get: () => testState.currentTime,
+          set: (value) => { testState.currentTime = value; },
+        },
+        readyState: { configurable: true, get: () => 4 },
+        currentSrc: { configurable: true, get: () => player.getAttribute('src') || '' },
+      });
+      player.play = async () => {
+        testState.playCount += 1;
+        if (testState.rejectPlayCount > 0) {
+          testState.rejectPlayCount -= 1;
+          throw new DOMException('Autoplay blocked', 'NotAllowedError');
+        }
+        testState.paused = false;
+      };
+
+      document.getElementById('lesson-b').addEventListener('click', (event) => {
+        event.preventDefault();
+        testState.clickCount += 1;
+        testState.ended = false;
+        testState.paused = true;
+        testState.currentTime = 0;
+        player.setAttribute('src', 'lesson-b.mp4');
+        document.getElementById('current-task').textContent = '当前任务：课程 B';
+        player.dispatchEvent(new Event('loadedmetadata'));
+        player.dispatchEvent(new Event('canplay'));
+      });
+
+      if (testMode === 'duplicate') {
+        const duplicate = document.createElement('li');
+        duplicate.innerHTML = '<a class="course-link" href="#duplicate">课程 A</a>';
+        document.querySelector('#course-list ul').append(duplicate);
+      }
+    </script>
+    <script src="../teta-autoplay.user.js"></script>
+    <script>
+      const failures = [];
+
+      function finish() {
+        document.getElementById('result').textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
+      }
+
+      if (testMode === 'login') {
+        setTimeout(() => {
+          if (document.getElementById('teta-autoplay-status')) failures.push('登录页仍启动了自动播放');
+          if (testState.clickCount !== 0) failures.push('登录页发生了课程点击');
+          finish();
+        }, 300);
+      } else if (testMode === 'duplicate') {
+        setTimeout(() => {
+          testState.paused = true;
+          testState.ended = true;
+          testState.currentTime = 100;
+          player.dispatchEvent(new Event('ended'));
+        }, 120);
+        setTimeout(() => {
+          if (testState.clickCount !== 0) failures.push('同名课程重复时仍发生了点击');
+          const status = document.getElementById('teta-autoplay-status');
+          if (status?.dataset.state !== 'warning') failures.push(`重复课程的停止状态为 ${status?.dataset.state || '缺失'}`);
+          finish();
+        }, 500);
+      } else {
+        // 普通暂停不应切换课程。
+        setTimeout(() => {
+          testState.paused = true;
+          player.dispatchEvent(new Event('pause'));
+        }, 60);
+
+        setTimeout(() => {
+          if (testState.clickCount !== 0) failures.push('普通暂停时误点了下一课');
+          testState.ended = true;
+          testState.currentTime = 100;
+          player.dispatchEvent(new Event('ended'));
+        }, 120);
+
+        // 第一条结束后应切换到 B 并调用 play()。
+        setTimeout(() => {
+          if (testState.clickCount !== 1) failures.push(`下一课点击次数为 ${testState.clickCount}`);
+          if (!document.getElementById('current-task').textContent.includes('课程 B')) failures.push('任务标题未切换到 B');
+
+          if (testMode === 'fallback') {
+            const button = document.querySelector('#teta-autoplay-status button');
+            if (!button || button.style.display === 'none') {
+              failures.push('自动播放被拒绝后未显示继续播放按钮');
+            } else {
+              button.click();
+            }
+          } else if (testState.playCount !== 1) {
+            failures.push(`自动播放调用次数为 ${testState.playCount}`);
+          }
+        }, 560);
+
+        setTimeout(() => {
+          if (testMode === 'fallback' && testState.playCount !== 2) {
+            failures.push(`人工继续后 play() 总调用次数为 ${testState.playCount}`);
+          }
+          testState.paused = true;
+          testState.ended = true;
+          testState.currentTime = 100;
+          player.dispatchEvent(new Event('ended'));
+        }, 700);
+
+        // B 是最后一条，不应再点其他链接。
+        setTimeout(() => {
+          if (testState.clickCount !== 1) failures.push('最后一条结束后仍然发生了点击');
+          const status = document.getElementById('teta-autoplay-status');
+          if (status?.dataset.state !== 'complete') failures.push(`最终状态为 ${status?.dataset.state || '缺失'}`);
+          finish();
+        }, 1050);
+      }
+    </script>
+  </body>
+</html>
